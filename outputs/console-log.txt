@@ -1,0 +1,57 @@
+============================================================
+  PALLIATIVE CARE AI — TRAINING
+============================================================
+
+[1/6] Loading data...
+  No --data file provided. Using dummy data.
+  Generating dummy data for 10000 patients...
+  ✓ 114,615 readings | 24.1% deterioration rate
+
+[2/6] Engineering features...
+  ✓ Engineered 9 additional features (rolling averages, trends, NEWS2 score)
+  ✓ Total features: 23
+
+[3/6] Train: 91,692 | Test: 22,923
+
+[4/6] Training ensemble model (RF + GradientBoosting + LogisticRegression)...
+  ✓ Ensemble trained
+
+[5/6] Evaluating...
+
+  ┌─────────────────────────────────────────────────────┐
+  │              MODEL PERFORMANCE SUMMARY              │
+  ├─────────────────────────────────────────────────────┤
+  │  Accuracy:          73.4%                          │
+  │  AUC-ROC:           0.660  (0.5=random, 1.0=perfect) │
+  │  Avg Precision:     0.366                          │
+  │  F1 Score:          0.307                          │
+  │  Cross-Val AUC:     0.657 ± 0.007              │
+  ├─────────────────────────────────────────────────────┤
+  │  True Positives:    1350  (caught deteriorations)      │
+  │  True Negatives:    15484  (correctly stable)           │
+  │  False Positives:   1910  (unnecessary alerts)         │
+  │  False Negatives:   4179  (missed — key metric)        │
+  └─────────────────────────────────────────────────────┘
+
+               precision    recall  f1-score   support
+
+       Stable       0.79      0.89      0.84     17394
+Deteriorating       0.41      0.24      0.31      5529
+
+     accuracy                           0.73     22923
+    macro avg       0.60      0.57      0.57     22923
+ weighted avg       0.70      0.73      0.71     22923
+
+
+[6/6] Generating report...
+  ✓ Performance report → outputs/model_performance_report.png
+  ✓ Model saved → model/trained_model.pkl
+  ✓ Metadata  → model/model_metadata.json
+
+============================================================
+  ✅ TRAINING COMPLETE
+  AUC-ROC: 0.660 | CV Mean: 0.657
+  Next steps:
+    Predict on new data:  python predict.py --data new_patients.xlsx
+    Start web interface:  python app.py
+============================================================
