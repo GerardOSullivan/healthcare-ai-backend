@@ -5,3 +5,5 @@ seaborn
 scikit-learn
 openpyxl
 xlrd
+flask 
+flask-cors
