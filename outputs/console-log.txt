@@ -1,19 +1,22 @@
 ============================================================
-  PALLIATIVE CARE AI — TRAINING
+  PCNA PREDICTION MODEL — TRAINING
 ============================================================
 
 [1/6] Loading data...
-  No --data file provided. Using dummy data.
-  Generating dummy data for 10000 patients...
-  ✓ 114,615 readings | 24.1% deterioration rate
+  No --data folder provided. Using synthetic dummy data.
+  TIP: Run with --data ./PCNA to train on real resident data.
 
-[2/6] Engineering features...
-  ✓ Engineered 9 additional features (rolling averages, trends, NEWS2 score)
-  ✓ Total features: 23
+  Generating 10000 synthetic residents...
+  ✓ 10000 synthetic residents | PCNA rate: 51.0%
 
-[3/6] Train: 91,692 | Test: 22,923
+[2/6] Preparing features...
+  ✓ Features used:  32
+  ✓ Total residents: 10000
+  ✓ PCNA positive:   5097 (51.0%)
 
-[4/6] Training ensemble model (RF + GradientBoosting + LogisticRegression)...
+[3/6] Train: 8000 residents | Test: 2000 residents
+
+[4/6] Training ensemble model (RandomForest + GradientBoosting + LogisticRegression)...
   ✓ Ensemble trained
 
 [5/6] Evaluating...
@@ -21,37 +24,39 @@
   ┌─────────────────────────────────────────────────────┐
   │              MODEL PERFORMANCE SUMMARY              │
   ├─────────────────────────────────────────────────────┤
-  │  Accuracy:          73.4%                          │
-  │  AUC-ROC:           0.660  (0.5=random, 1.0=perfect) │
-  │  Avg Precision:     0.366                          │
-  │  F1 Score:          0.307                          │
-  │  Cross-Val AUC:     0.657 ± 0.007              │
+  │  Accuracy:          62.5%                          │
+  │  AUC-ROC:           0.683  (0.5=random, 1.0=perfect) │
+  │  Avg Precision:     0.683                          │
+  │  F1 Score:          0.626                          │
+  │  5-Fold CV: 0.678 ± 0.010           │
   ├─────────────────────────────────────────────────────┤
-  │  True Positives:    1350  (caught deteriorations)      │
-  │  True Negatives:    15484  (correctly stable)           │
-  │  False Positives:   1910  (unnecessary alerts)         │
-  │  False Negatives:   4179  (missed — key metric)        │
+  │  True Positives:     626  (correctly flagged for PCNA)  │
+  │  True Negatives:     625  (correctly stable)           │
+  │  False Positives:    356  (unnecessary PCNA referrals) │
+  │  False Negatives:    393  (missed — key metric)        │
   └─────────────────────────────────────────────────────┘
 
-               precision    recall  f1-score   support
+              precision    recall  f1-score   support
 
-       Stable       0.79      0.89      0.84     17394
-Deteriorating       0.41      0.24      0.31      5529
+     No PCNA       0.61      0.64      0.63       981
+  Needs PCNA       0.64      0.61      0.63      1019
 
-     accuracy                           0.73     22923
-    macro avg       0.60      0.57      0.57     22923
- weighted avg       0.70      0.73      0.71     22923
+    accuracy                           0.63      2000
+   macro avg       0.63      0.63      0.63      2000
+weighted avg       0.63      0.63      0.63      2000
 
 
-[6/6] Generating report...
-  ✓ Performance report → outputs/model_performance_report.png
-  ✓ Model saved → model/trained_model.pkl
-  ✓ Metadata  → model/model_metadata.json
+[6/6] Generating performance report...
+  ✓ Performance report → outputs/pcna_model_performance_report.png
+  ✓ Model saved  → model/trained_model.pkl
+  ✓ Metadata     → model/model_metadata.json
 
 ============================================================
   ✅ TRAINING COMPLETE
-  AUC-ROC: 0.660 | CV Mean: 0.657
+  AUC-ROC: 0.683  |  CV Mean: 0.678
+
   Next steps:
-    Predict on new data:  python predict.py --data new_patients.xlsx
-    Start web interface:  python app.py
+    Train on real data:    python train_model.py --data ./PCNA
+    Predict new residents: python predict.py --data ./new_residents_folder
+    Launch web interface:  python app.py
 ============================================================

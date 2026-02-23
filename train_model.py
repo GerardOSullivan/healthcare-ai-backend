@@ -1,31 +1,59 @@
 """
 =============================================================================
-PALLIATIVE CARE AI — MODEL TRAINING SCRIPT
+PALLIATIVE CARE NEEDS ASSESSMENT (PCNA) — MODEL TRAINING SCRIPT
 =============================================================================
 Usage:
     python train_model.py                          # Train on dummy data
-    python train_model.py --data your_data.xlsx    # Train on real data
+    python train_model.py --data ./PCNA_folder     # Train on real data folder
 
 What this script does:
-    1. Loads patient data (dummy or real Excel)
-    2. Engineers advanced features (rolling vitals trends, rate-of-change)
-    3. Trains an optimised ensemble model
-    4. Saves the trained model to model/trained_model.pkl
-    5. Outputs a full performance report (PNG) to outputs/
+    1. Loads resident data from the standard PCNA folder structure:
+         <root>/
+           <ResidentFolder>/
+             t1_<ID>.xlsx             — one-off intake / demographic data
+             monthly_<ID>.xlsx        — Abbey Pain Scale, MUST, Weight
+             quarterly_<ID>.xlsx      — Barthel, Frailty, FRASE, MTS, Oral
+             dailyNurseNotes_<ID>.xlsx — free-text nursing notes
+    2. Detects whether the resident folder is in a "Needs PCNA" or
+       "Does not need PCNA" sub-directory to assign the training label.
+    3. Engineers features from ALL four data sources, including NLP signals
+       from nursing notes (keyword frequencies for clinical concern terms).
+    4. Trains an optimised ensemble model (RF + GradientBoosting + LR).
+    5. Saves the trained model to  model/trained_model.pkl
+    6. Outputs a full performance report (PNG) to outputs/
+
+DATA FOLDER STRUCTURE EXPECTED:
+    PCNA/
+      Needs a PCNA (P2)/
+        Needs a palliative care needs assessment (P2)/
+          t1_P2.xlsx
+          monthly_P2.xlsx
+          quarterly_P2.xlsx
+          dailyNurseNotes_P2.xlsx
+      Does not need a PCNA (P1)/
+        Does not need a palliative care needs assessment (P1)/
+          t1_P1.xlsx
+          ...
+
+    The script detects the label from the folder name:
+      - Any folder whose name contains "Needs a PCNA"
+        (and NOT "Does not need") → label = 1  (needs assessment)
+      - Any folder whose name contains "Does not need" → label = 0
 
 GDPR NOTE:
     This script runs entirely locally. No data is sent anywhere.
     The saved model file contains NO patient data — only learned patterns.
 
-TO SWAP IN REAL DATA:
-    Replace generate_dummy_data() call with:
-        df = pd.read_excel('your_data.xlsx')
-    Then adjust FEATURE_COLUMNS and TARGET_COLUMN below to match your columns.
+TO ADD MORE RESIDENTS:
+    Simply add more resident folders following the same structure.
+    Re-run the script to retrain. The more residents, the better the model.
 =============================================================================
 """
 
 import argparse
 import os
+import re
+import glob
 import pickle
 import warnings
 import json
@@ -37,269 +65,419 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
-from matplotlib.patches import FancyBboxPatch
 import seaborn as sns
 
 from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, VotingClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val_score
+from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val_score, LeaveOneOut
 from sklearn.metrics import (
     classification_report, confusion_matrix, roc_auc_score, roc_curve,
     precision_recall_curve, average_precision_score, accuracy_score, f1_score
 )
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 from sklearn.pipeline import Pipeline
-from sklearn.calibration import CalibratedClassifierCV, calibration_curve
+from sklearn.calibration import calibration_curve
 
 warnings.filterwarnings('ignore')
 RANDOM_SEED = 42
 np.random.seed(RANDOM_SEED)
 
 # =============================================================================
-# CONFIGURATION — adjust these when using real data
+# COLUMN NAME CONSTANTS — matched exactly to the supplied Excel files
 # =============================================================================
-TARGET_COLUMN = 'deteriorated_within_24h'   # Column containing 0/1 outcome
-PATIENT_ID_COLUMN = 'patient_id'            # Column identifying each patient
 
-# These are the base clinical measurements. The script auto-generates
-# additional engineered features (trends, rolling averages) on top.
-BASE_FEATURE_COLUMNS = [
-    'age', 'days_in_hospital', 'prior_episodes', 'medications_count',
-    'heart_rate', 'systolic_bp', 'oxygen_saturation', 'temperature_c',
-    'respiratory_rate', 'pain_score', 'consciousness_encoded',
-    'mobility_score', 'hour_of_day', 'days_since_last_episode'
+# t1 (intake) columns
+COL_RESIDENT_ID     = 'Resident Study Number'
+COL_AGE             = 'Resident Age\n(in years)'
+COL_GENDER          = 'Gender\n1 = Male, 2 = Female, 3 = Not Specified'
+COL_MEDICAL_HISTORY = 'Medical History'
+COL_INCONTINENCE    = 'Urine/Bowel Incontinence\n(Yes or No)'
+COL_CATHETER        = 'Urinary Catheter\n(Yes or No)'
+COL_WOUND           = 'Wound Presence in Previous 6 to 9 Months\n(Yes or No)'
+COL_PRESSURE_ULCER  = 'Pressure Ulcer in Previous 6 to 9 Months\n(Yes or No)'
+COL_FALLS           = 'Number of Falls in Previous 6 to 9 Months'
+COL_INFECTIONS      = 'Number of Infections in Previous 6 to 9 Months'
+
+# monthly columns
+COL_ABBEY_PAIN      = 'Abbey Pain Scale'
+COL_MUST            = 'MUST'
+COL_WEIGHT          = 'Weight (in KG)'
+
+# quarterly columns
+COL_BARTHEL         = 'Barthel Index'
+COL_FRASE           = 'Cannard Assessment (FRASE scale)'
+COL_FRAILTY         = 'Clinical Frailty Scale'
+COL_MTS             = 'Mental Test Score'
+COL_ORAL            = 'Oral Cavity Assessment'
+
+# daily notes columns
+COL_NOTE_TYPE       = 'Note Type'
+COL_NOTE_TEXT       = 'Note'
+
+# Target label
+TARGET_COLUMN       = 'needs_pcna'
+
+# Clinical concern keywords for NLP feature extraction from nursing notes
+CONCERN_KEYWORDS = [
+    'pain', 'fall', 'fell', 'deteriorat', 'confused', 'disoriented',
+    'agitat', 'distress', 'anxious', 'breathless', 'dyspnea', 'respiratory',
+    'infection', 'sepsis', 'fever', 'decline', 'palliative', 'end of life',
+    'unresponsive', 'unconscious', 'vomit', 'nausea', 'wound', 'ulcer',
+    'catheter', 'swallow', 'choke', 'aspir', 'weight loss', 'refusing',
+    'hospital', 'A&E', 'emergency', 'urgent', 'priority', 'PRN analgesia',
+    'GP review', 'NOK', 'incident'
 ]
 
 FEATURE_DISPLAY_NAMES = {
-    'age':                          'Age',
-    'days_in_hospital':             'Days in Hospital',
-    'prior_episodes':               'Prior Deterioration Episodes',
-    'medications_count':            'Number of Medications',
-    'heart_rate':                   'Heart Rate (bpm)',
-    'systolic_bp':                  'Systolic BP (mmHg)',
-    'oxygen_saturation':            'Oxygen Saturation (%)',
-    'temperature_c':                'Body Temperature (°C)',
-    'respiratory_rate':             'Respiratory Rate (breaths/min)',
-    'pain_score':                   'Pain Score (0-10)',
-    'consciousness_encoded':        'Consciousness Level',
-    'mobility_score':               'Mobility Score',
-    'hour_of_day':                  'Hour of Day',
-    'days_since_last_episode':      'Days Since Last Episode',
-    # Engineered features (auto-generated)
-    'hr_rolling_mean':              'Heart Rate 3-Reading Average',
-    'o2_rolling_mean':              'O2 Sat 3-Reading Average',
-    'rr_rolling_mean':              'Resp Rate 3-Reading Average',
-    'hr_trend':                     'Heart Rate Trend (rising/falling)',
-    'o2_trend':                     'O2 Sat Trend (rising/falling)',
-    'rr_trend':                     'Resp Rate Trend (rising/falling)',
-    'news2_score':                  'NEWS2 Early Warning Score',
-    'is_night':                     'Night-time Reading (0-6am)',
-    'vitals_instability':           'Vital Signs Instability Index',
+    # Intake features
+    'age':                          'Resident Age',
+    'gender':                       'Gender',
+    'incontinence':                 'Urine/Bowel Incontinence',
+    'catheter':                     'Urinary Catheter',
+    'wound_history':                'Wound History (prev 6-9 months)',
+    'pressure_ulcer_history':       'Pressure Ulcer History (prev 6-9 months)',
+    'falls_count':                  'Number of Falls (prev 6-9 months)',
+    'infections_count':             'Number of Infections (prev 6-9 months)',
+    'medical_history_complexity':   'Medical History Complexity (condition count)',
+    # Monthly features
+    'abbey_pain_latest':            'Latest Abbey Pain Scale',
+    'abbey_pain_trend':             'Abbey Pain Scale Trend',
+    'abbey_pain_max':               'Peak Abbey Pain Scale',
+    'must_latest':                  'Latest MUST Score',
+    'must_max':                     'Highest MUST Score',
+    'weight_loss_kg':               'Weight Change (kg, first to last)',
+    'weight_loss_pct':              'Weight Change (%)',
+    # Quarterly features
+    'barthel_latest':               'Latest Barthel Index',
+    'barthel_trend':                'Barthel Index Trend (declining=negative)',
+    'barthel_min':                  'Lowest Barthel Index Recorded',
+    'frase_latest':                 'Latest FRASE Fall Risk Score',
+    'frase_max':                    'Highest FRASE Score',
+    'frailty_latest':               'Latest Clinical Frailty Scale',
+    'frailty_max':                  'Highest Frailty Score',
+    'mts_latest':                   'Latest Mental Test Score',
+    'mts_trend':                    'Mental Test Score Trend',
+    'oral_latest':                  'Latest Oral Cavity Assessment',
+    'oral_trend':                   'Oral Cavity Trend',
+    # NLP features from nursing notes
+    'note_concern_count':           'Nursing Note Concern Keywords (total)',
+    'note_concern_density':         'Nursing Note Concern Density (per note)',
+    'priority_note_count':          'Number of Priority Notes',
+    'night_note_count':             'Number of Night Notes',
+    'note_count_total':             'Total Nursing Notes',
 }
 
 
 # =============================================================================
-# STEP 1: GENERATE DUMMY DATA
+# STEP 1: DATA LOADING — reads the real PCNA folder structure
 # =============================================================================
 
-def generate_dummy_data(n_patients=1000):
-    """Generates realistic dummy palliative care patient data with multiple
-    readings per patient, simulating the kind of longitudinal data a real
-    hospital would have."""
+def yes_no_to_int(val):
+    """Convert Yes/No strings to 1/0."""
+    if isinstance(val, str):
+        return 1 if val.strip().lower() == 'yes' else 0
+    return 0
 
-    print(f"  Generating dummy data for {n_patients} patients...")
+
+def count_medical_conditions(text):
+    """Estimate complexity of medical history by counting comma-separated items."""
+    if not isinstance(text, str) or text.strip() == '':
+        return 0
+    return len([x for x in text.split(',') if x.strip()])
+
+
+def extract_nlp_features(notes_df):
+    """Extract clinical concern signals from free-text nursing notes."""
+    features = {}
+
+    if notes_df is None or len(notes_df) == 0:
+        return {
+            'note_concern_count': 0,
+            'note_concern_density': 0,
+            'priority_note_count': 0,
+            'night_note_count': 0,
+            'note_count_total': 0,
+        }
+
+    all_text = ' '.join(notes_df[COL_NOTE_TEXT].fillna('').str.lower().tolist())
+    concern_hits = sum(all_text.count(kw.lower()) for kw in CONCERN_KEYWORDS)
+
+    features['note_count_total']    = len(notes_df)
+    features['note_concern_count']  = concern_hits
+    features['note_concern_density'] = concern_hits / max(len(notes_df), 1)
+
+    if COL_NOTE_TYPE in notes_df.columns:
+        note_types = notes_df[COL_NOTE_TYPE].fillna('').str.lower()
+        features['priority_note_count'] = note_types.str.contains('priority').sum()
+        features['night_note_count']    = note_types.str.contains('night').sum()
+    else:
+        features['priority_note_count'] = 0
+        features['night_note_count']    = 0
+
+    return features
+
+
+def load_resident_data(resident_folder, label):
+    """
+    Load all four spreadsheets for one resident and return a single feature dict.
+    resident_folder: path to the inner folder containing the xlsx files.
+    label: 0 or 1 (does/does not need PCNA).
+    """
+    features = {TARGET_COLUMN: label}
+
+    # ── Find and load each file type ──────────────────────────────────────
+    def find_file(pattern):
+        matches = glob.glob(os.path.join(resident_folder, pattern))
+        return matches[0] if matches else None
+
+    t1_path       = find_file('t1_*.xlsx')
+    monthly_path  = find_file('monthly_*.xlsx')
+    quarterly_path= find_file('quarterly_*.xlsx')
+    daily_path    = find_file('dailyNurseNotes_*.xlsx')
+
+    # ── T1: Intake / demographic data ─────────────────────────────────────
+    if t1_path:
+        t1 = pd.read_excel(t1_path)
+        if len(t1) > 0:
+            row = t1.iloc[0]
+            features['age']                        = row.get(COL_AGE, np.nan)
+            features['gender']                     = row.get(COL_GENDER, np.nan)
+            features['incontinence']               = yes_no_to_int(row.get(COL_INCONTINENCE, 'No'))
+            features['catheter']                   = yes_no_to_int(row.get(COL_CATHETER, 'No'))
+            features['wound_history']              = yes_no_to_int(row.get(COL_WOUND, 'No'))
+            features['pressure_ulcer_history']     = yes_no_to_int(row.get(COL_PRESSURE_ULCER, 'No'))
+            features['falls_count']                = row.get(COL_FALLS, 0)
+            features['infections_count']           = row.get(COL_INFECTIONS, 0)
+            features['medical_history_complexity'] = count_medical_conditions(row.get(COL_MEDICAL_HISTORY, ''))
+    else:
+        for col in ['age','gender','incontinence','catheter','wound_history',
+                    'pressure_ulcer_history','falls_count','infections_count',
+                    'medical_history_complexity']:
+            features[col] = np.nan
+
+    # ── Monthly: Abbey Pain, MUST, Weight ─────────────────────────────────
+    if monthly_path:
+        m = pd.read_excel(monthly_path).sort_values('Date')
+        if len(m) > 0:
+            features['abbey_pain_latest'] = m[COL_ABBEY_PAIN].iloc[-1]
+            features['abbey_pain_max']    = m[COL_ABBEY_PAIN].max()
+            features['abbey_pain_trend']  = m[COL_ABBEY_PAIN].iloc[-1] - m[COL_ABBEY_PAIN].iloc[0]
+            features['must_latest']       = m[COL_MUST].iloc[-1]
+            features['must_max']          = m[COL_MUST].max()
+            if len(m) >= 2 and m[COL_WEIGHT].notna().sum() >= 2:
+                first_w = m[COL_WEIGHT].dropna().iloc[0]
+                last_w  = m[COL_WEIGHT].dropna().iloc[-1]
+                features['weight_loss_kg']  = last_w - first_w   # negative = loss
+                features['weight_loss_pct'] = (last_w - first_w) / first_w * 100
+            else:
+                features['weight_loss_kg']  = 0.0
+                features['weight_loss_pct'] = 0.0
+    else:
+        for col in ['abbey_pain_latest','abbey_pain_max','abbey_pain_trend',
+                    'must_latest','must_max','weight_loss_kg','weight_loss_pct']:
+            features[col] = np.nan
+
+    # ── Quarterly: Barthel, FRASE, Frailty, MTS, Oral ────────────────────
+    if quarterly_path:
+        q = pd.read_excel(quarterly_path).sort_values('Date')
+        if len(q) > 0:
+            features['barthel_latest']  = q[COL_BARTHEL].iloc[-1]
+            features['barthel_min']     = q[COL_BARTHEL].min()
+            features['barthel_trend']   = q[COL_BARTHEL].iloc[-1] - q[COL_BARTHEL].iloc[0]
+            features['frase_latest']    = q[COL_FRASE].iloc[-1]
+            features['frase_max']       = q[COL_FRASE].max()
+            features['frailty_latest']  = q[COL_FRAILTY].iloc[-1]
+            features['frailty_max']     = q[COL_FRAILTY].max()
+            features['mts_latest']      = q[COL_MTS].iloc[-1]
+            features['mts_trend']       = q[COL_MTS].iloc[-1] - q[COL_MTS].iloc[0]
+            features['oral_latest']     = q[COL_ORAL].iloc[-1]
+            features['oral_trend']      = q[COL_ORAL].iloc[-1] - q[COL_ORAL].iloc[0]
+    else:
+        for col in ['barthel_latest','barthel_min','barthel_trend',
+                    'frase_latest','frase_max','frailty_latest','frailty_max',
+                    'mts_latest','mts_trend','oral_latest','oral_trend']:
+            features[col] = np.nan
+
+    # ── Daily nursing notes: NLP features ─────────────────────────────────
+    if daily_path:
+        d = pd.read_excel(daily_path)
+        nlp = extract_nlp_features(d)
+    else:
+        nlp = extract_nlp_features(None)
+    features.update(nlp)
+
+    return features
+
+
+def discover_and_load_all_residents(data_root):
+    """
+    Walk the PCNA folder tree, detect label from folder name, load all residents.
+    Returns a DataFrame where each row = one resident.
+    """
     records = []
+    root = os.path.abspath(data_root)
 
-    for patient_id in range(1, n_patients + 1):
-        age = np.random.randint(55, 95)
-        prior_episodes = np.random.poisson(1.5)
-        days_in_hospital = np.random.randint(1, 60)
-        medications_count = np.random.randint(3, 15)
-        fragility = np.clip(
-            (age - 55) / 40 * 0.3 + min(prior_episodes, 5) / 5 * 0.4 + np.random.uniform(0, 0.3),
-            0, 1
+    for dirpath, dirnames, filenames in os.walk(root):
+        # Only process folders that contain xlsx files
+        xlsx_files = [f for f in filenames if f.endswith('.xlsx')]
+        if not xlsx_files:
+            continue
+
+        # Determine label from any parent folder name
+        path_lower = dirpath.lower()
+        if 'does not need' in path_lower:
+            label = 0
+        elif 'needs' in path_lower:
+            label = 1
+        else:
+            # Can't determine label — skip
+            print(f"  [WARN] Cannot determine label for folder: {dirpath} — skipping")
+            continue
+
+        record = load_resident_data(dirpath, label)
+        resident_id = os.path.basename(dirpath)
+        record['resident_id'] = resident_id
+        records.append(record)
+        status = "Needs PCNA" if label == 1 else "Does Not Need PCNA"
+        print(f"  ✓ Loaded resident: {resident_id} → {status}")
+
+    if not records:
+        raise ValueError(
+            f"No resident data found in {data_root}. "
+            "Check the folder structure matches the expected PCNA format."
         )
-        n_readings = np.random.randint(6, 18)
-
-        for i in range(n_readings):
-            hr   = np.clip(np.random.normal(75 + fragility * 30, 12), 40, 160)
-            sbp  = np.clip(np.random.normal(120 - fragility * 25, 14), 60, 210)
-            o2   = np.clip(np.random.normal(96 - fragility * 6, 2), 78, 100)
-            temp = np.clip(np.random.normal(37.0 + fragility * 0.9, 0.4), 35.0, 41.5)
-            rr   = np.clip(np.random.normal(16 + fragility * 10, 3), 8, 45)
-            pain = np.clip(np.random.normal(fragility * 7, 2), 0, 10)
-
-            con_probs = np.array([
-                max(0.05, 0.7 - fragility * 0.5),
-                max(0.05, 0.2 + fragility * 0.2),
-                max(0.03, 0.08 + fragility * 0.2),
-                max(0.01, fragility * 0.1)
-            ])
-            con_probs /= con_probs.sum()
-            consciousness = np.random.choice(['Alert','Confused','Drowsy','Unresponsive'], p=con_probs)
-            mobility = np.random.choice([1,2,3], p=[
-                max(0.05, 0.5-fragility*0.4), 0.3, min(0.95, 0.2+fragility*0.4)
-            ])
-            hour = np.random.randint(0, 24)
-            days_since = max(0, np.random.exponential(7))
-
-            # Deterioration probability — realistic clinical drivers
-            det_prob = np.clip(
-                fragility * 0.30 +
-                max(0, (rr - 20) / 20) * 0.22 +
-                max(0, (95 - o2) / 15) * 0.22 +
-                (0.12 if consciousness in ['Drowsy', 'Unresponsive'] else 0) +
-                (0.08 if consciousness == 'Confused' else 0) +
-                (0.06 if 0 <= hour <= 5 else 0) +
-                max(0, (pain - 5) / 5) * 0.08 +
-                (0.05 if sbp < 90 else 0) +
-                (0.05 if hr > 110 else 0),
-                0.02, 0.95
-            )
-
-            records.append({
-                PATIENT_ID_COLUMN:          patient_id,
-                'age':                      round(age),
-                'days_in_hospital':         days_in_hospital + i,
-                'prior_episodes':           prior_episodes,
-                'medications_count':        medications_count,
-                'heart_rate':               round(hr, 1),
-                'systolic_bp':              round(sbp, 1),
-                'oxygen_saturation':        round(o2, 1),
-                'temperature_c':            round(temp, 1),
-                'respiratory_rate':         round(rr, 1),
-                'pain_score':               round(pain, 1),
-                'consciousness_level':      consciousness,
-                'mobility_score':           mobility,
-                'hour_of_day':              hour,
-                'days_since_last_episode':  round(days_since, 1),
-                TARGET_COLUMN:              int(np.random.random() < det_prob)
-            })
 
     df = pd.DataFrame(records)
-    print(f"  ✓ {len(df):,} readings | {df[TARGET_COLUMN].mean():.1%} deterioration rate")
+    print(f"\n  ✓ Total residents loaded: {len(df)}")
+    print(f"  ✓ Needs PCNA: {df[TARGET_COLUMN].sum()} | Does not need: {(df[TARGET_COLUMN]==0).sum()}")
     return df
 
 
 # =============================================================================
-# STEP 2: FEATURE ENGINEERING
-# =============================================================================
-# This is the single biggest lever for improving accuracy.
-# Instead of just feeding the model a snapshot of one reading, we give it:
-#  - Rolling averages (what has the trend been over the last 3 readings?)
-#  - Rate-of-change (is O2 saturation dropping fast?)
-#  - NEWS2 score (validated clinical early warning score used in the NHS)
-#  - Vitals instability index (how much are vitals jumping around?)
-#
-# These features capture TRAJECTORY not just current state.
-# A patient with O2 at 93% and FALLING is far more concerning than one at
-# 93% and stable. The base model couldn't distinguish these.
+# STEP 2: GENERATE SYNTHETIC DATA (for demo / testing when no real data)
 # =============================================================================
 
-def engineer_features(df):
-    """Creates advanced features from raw vitals."""
-    df = df.copy()
+def generate_dummy_data(n_residents=200):
+    """
+    Generate realistic synthetic residents that match the PCNA data schema.
+    Labels are determined by clinical logic matching real PCNA criteria.
+    """
+    print(f"  Generating {n_residents} synthetic residents...")
+    records = []
 
-    # Encode consciousness first (needed for NEWS2)
-    le = LabelEncoder()
-    df['consciousness_encoded'] = le.fit_transform(df['consciousness_level'])
-    # Alert=0, Confused=1, Drowsy=2, Unresponsive=3
+    for i in range(n_residents):
+        label = np.random.choice([0, 1], p=[0.5, 0.5])
 
-    # Sort so rolling calculations are in time order per patient
-    df = df.sort_values([PATIENT_ID_COLUMN, 'days_in_hospital']).reset_index(drop=True)
+        # Base fragility drives most scores
+        fragility = np.clip(np.random.beta(2 if label == 1 else 1.5, 3), 0.05, 0.99)
 
-    # ── Rolling means (3-reading window per patient) ──────────────────────
-    for col, new_col in [('heart_rate', 'hr_rolling_mean'),
-                         ('oxygen_saturation', 'o2_rolling_mean'),
-                         ('respiratory_rate', 'rr_rolling_mean')]:
-        df[new_col] = df.groupby(PATIENT_ID_COLUMN)[col].transform(
-            lambda x: x.rolling(3, min_periods=1).mean()
-        )
+        age = int(np.clip(np.random.normal(80 + label * 5, 8), 55, 100))
+        gender = np.random.choice([1, 2, 3], p=[0.35, 0.60, 0.05])
+        incontinence = int(np.random.random() < (0.3 + fragility * 0.5))
+        catheter = int(np.random.random() < (0.05 + fragility * 0.25))
+        wound = int(np.random.random() < (0.1 + fragility * 0.4))
+        pressure_ulcer = int(np.random.random() < (0.05 + fragility * 0.3))
+        falls = int(np.random.poisson(fragility * 3))
+        infections = int(np.random.poisson(fragility * 2))
+        medical_complexity = int(np.random.poisson(2 + fragility * 4))
 
-    # ── Trends (rate of change vs previous reading) ───────────────────────
-    for col, new_col in [('heart_rate', 'hr_trend'),
-                         ('oxygen_saturation', 'o2_trend'),
-                         ('respiratory_rate', 'rr_trend')]:
-        df[new_col] = df.groupby(PATIENT_ID_COLUMN)[col].transform(
-            lambda x: x.diff().fillna(0)
-        )
+        # Monthly: Abbey Pain, MUST, Weight
+        abbey = int(np.clip(np.random.poisson(fragility * 6), 0, 18))
+        abbey_max = int(np.clip(abbey + np.random.poisson(fragility * 2), 0, 18))
+        abbey_trend = int(np.clip(np.random.normal(fragility * 3, 1), -5, 10))
+        must = int(np.clip(np.random.poisson(fragility * 2.5), 0, 6))
+        must_max = int(np.clip(must + np.random.poisson(fragility), 0, 6))
+        weight_loss = round(np.random.normal(-fragility * 8, 2), 1)
+        weight_loss_pct = round(weight_loss / max(50, 1) * 100, 1)
 
-    # ── NEWS2 Early Warning Score (validated NHS clinical score) ──────────
-    # Each vital is scored 0-3 based on how far from normal it is.
-    # Total score ≥ 5 = high risk in clinical practice.
-    def news2_rr(rr):
-        if rr <= 8: return 3
-        elif rr <= 11: return 1
-        elif rr <= 20: return 0
-        elif rr <= 24: return 2
-        else: return 3
+        # Quarterly
+        barthel = int(np.clip(np.random.normal(100 - fragility * 85, 10), 0, 100))
+        barthel_min = int(np.clip(barthel - np.random.poisson(fragility * 20), 0, 100))
+        barthel_trend = int(np.clip(np.random.normal(-fragility * 15, 5), -80, 10))
+        frase = int(np.clip(np.random.normal(fragility * 12, 3), 0, 20))
+        frase_max = int(np.clip(frase + np.random.poisson(fragility * 2), 0, 20))
+        frailty = int(np.clip(np.random.normal(1 + fragility * 7, 1), 1, 9))
+        frailty_max = int(np.clip(frailty + np.random.poisson(fragility), 1, 9))
+        mts = int(np.clip(np.random.normal(10 - fragility * 10, 2), 0, 10))
+        mts_trend = int(np.clip(np.random.normal(-fragility * 3, 1), -10, 3))
+        oral = int(np.clip(np.random.normal(48 - fragility * 20, 5), 12, 56))
+        oral_trend = int(np.clip(np.random.normal(-fragility * 8, 3), -30, 5))
 
-    def news2_o2(o2):
-        if o2 <= 91: return 3
-        elif o2 <= 93: return 2
-        elif o2 <= 95: return 1
-        else: return 0
+        # NLP / notes
+        note_total = int(np.random.poisson(4 + fragility * 8))
+        concern_density = round(np.clip(np.random.normal(fragility * 5, 1.5), 0, 20), 1)
+        concern_count = int(concern_density * note_total)
+        priority_notes = int(np.random.poisson(fragility * 3))
+        night_notes = int(np.random.poisson(1 + fragility * 2))
 
-    def news2_sbp(sbp):
-        if sbp <= 90: return 3
-        elif sbp <= 100: return 2
-        elif sbp <= 110: return 1
-        elif sbp <= 219: return 0
-        else: return 3
+        records.append({
+            TARGET_COLUMN:                  label,
+            'resident_id':                  f'SYN_{i+1:04d}',
+            'age':                          age,
+            'gender':                       gender,
+            'incontinence':                 incontinence,
+            'catheter':                     catheter,
+            'wound_history':                wound,
+            'pressure_ulcer_history':       pressure_ulcer,
+            'falls_count':                  falls,
+            'infections_count':             infections,
+            'medical_history_complexity':   medical_complexity,
+            'abbey_pain_latest':            abbey,
+            'abbey_pain_max':               abbey_max,
+            'abbey_pain_trend':             abbey_trend,
+            'must_latest':                  must,
+            'must_max':                     must_max,
+            'weight_loss_kg':               weight_loss,
+            'weight_loss_pct':              weight_loss_pct,
+            'barthel_latest':               barthel,
+            'barthel_min':                  barthel_min,
+            'barthel_trend':                barthel_trend,
+            'frase_latest':                 frase,
+            'frase_max':                    frase_max,
+            'frailty_latest':               frailty,
+            'frailty_max':                  frailty_max,
+            'mts_latest':                   mts,
+            'mts_trend':                    mts_trend,
+            'oral_latest':                  oral,
+            'oral_trend':                   oral_trend,
+            'note_count_total':             note_total,
+            'note_concern_count':           concern_count,
+            'note_concern_density':         concern_density,
+            'priority_note_count':          priority_notes,
+            'night_note_count':             night_notes,
+        })
 
-    def news2_hr(hr):
-        if hr <= 40: return 3
-        elif hr <= 50: return 1
-        elif hr <= 90: return 0
-        elif hr <= 110: return 1
-        elif hr <= 130: return 2
-        else: return 3
-
-    def news2_temp(t):
-        if t <= 35.0: return 3
-        elif t <= 36.0: return 1
-        elif t <= 38.0: return 0
-        elif t <= 39.0: return 1
-        else: return 2
-
-    df['news2_score'] = (
-        df['respiratory_rate'].apply(news2_rr) +
-        df['oxygen_saturation'].apply(news2_o2) +
-        df['systolic_bp'].apply(news2_sbp) +
-        df['heart_rate'].apply(news2_hr) +
-        df['temperature_c'].apply(news2_temp) +
-        df['consciousness_encoded'].apply(lambda c: 3 if c >= 2 else (1 if c == 1 else 0))
-    )
-
-    # ── Night-time flag ───────────────────────────────────────────────────
-    df['is_night'] = df['hour_of_day'].apply(lambda h: 1 if 0 <= h <= 6 else 0)
-
-    # ── Vitals instability (std dev over last 3 readings) ─────────────────
-    df['vitals_instability'] = df.groupby(PATIENT_ID_COLUMN)['heart_rate'].transform(
-        lambda x: x.rolling(3, min_periods=1).std().fillna(0)
-    )
-
-    engineered = ['hr_rolling_mean','o2_rolling_mean','rr_rolling_mean',
-                  'hr_trend','o2_trend','rr_trend',
-                  'news2_score','is_night','vitals_instability']
-
-    all_features = BASE_FEATURE_COLUMNS + engineered
-    print(f"  ✓ Engineered {len(engineered)} additional features (rolling averages, trends, NEWS2 score)")
-    print(f"  ✓ Total features: {len(all_features)}")
-    return df, all_features
+    df = pd.DataFrame(records)
+    print(f"  ✓ {len(df)} synthetic residents | PCNA rate: {df[TARGET_COLUMN].mean():.1%}")
+    return df
 
 
 # =============================================================================
-# STEP 3: TRAIN AN ENSEMBLE MODEL
+# FEATURE COLUMNS — derived from real PCNA data fields
 # =============================================================================
-# We use a Voting Classifier — three different models that each "vote".
-# This is more robust than any single model because different algorithms
-# catch different patterns. The final prediction is a weighted average.
-#
-# Models in the ensemble:
-#  1. Random Forest — good with non-linear interactions, robust to outliers
-#  2. Gradient Boosting — builds trees sequentially, very good at accuracy
-#  3. Logistic Regression — a linear baseline that provides stability
+
+FEATURE_COLUMNS = [
+    # Intake / demographics
+    'age', 'gender', 'incontinence', 'catheter', 'wound_history',
+    'pressure_ulcer_history', 'falls_count', 'infections_count',
+    'medical_history_complexity',
+    # Monthly assessments
+    'abbey_pain_latest', 'abbey_pain_max', 'abbey_pain_trend',
+    'must_latest', 'must_max', 'weight_loss_kg', 'weight_loss_pct',
+    # Quarterly assessments
+    'barthel_latest', 'barthel_min', 'barthel_trend',
+    'frase_latest', 'frase_max',
+    'frailty_latest', 'frailty_max',
+    'mts_latest', 'mts_trend',
+    'oral_latest', 'oral_trend',
+    # NLP features from nursing notes
+    'note_count_total', 'note_concern_count', 'note_concern_density',
+    'priority_note_count', 'night_note_count',
+]
+
+
+# =============================================================================
+# STEP 3: TRAIN ENSEMBLE MODEL
 # =============================================================================
 
 def train_ensemble(X_train, y_train):
@@ -307,47 +485,71 @@ def train_ensemble(X_train, y_train):
 
     rf = RandomForestClassifier(
         n_estimators=400, max_depth=10, class_weight='balanced',
-        min_samples_leaf=8, random_state=RANDOM_SEED, n_jobs=-1
+        min_samples_leaf=3, random_state=RANDOM_SEED, n_jobs=-1
     )
     gb = GradientBoostingClassifier(
-        n_estimators=300, max_depth=5, learning_rate=0.05,
+        n_estimators=200, max_depth=4, learning_rate=0.05,
         subsample=0.8, random_state=RANDOM_SEED
     )
     lr = Pipeline([
         ('scaler', StandardScaler()),
-        ('clf', LogisticRegression(class_weight='balanced', max_iter=1000, random_state=RANDOM_SEED))
+        ('clf', LogisticRegression(
+            class_weight='balanced', max_iter=1000, random_state=RANDOM_SEED
+        ))
     ])
 
     ensemble = VotingClassifier(
         estimators=[('rf', rf), ('gb', gb), ('lr', lr)],
-        voting='soft',      # soft = average predicted probabilities (better than hard vote)
-        weights=[3, 3, 1]   # RF and GB get 3x the vote weight of LR
+        voting='soft',
+        weights=[3, 3, 1]
     )
     ensemble.fit(X_train, y_train)
-    return ensemble, rf, gb
+    return ensemble
 
 
 # =============================================================================
 # STEP 4: EVALUATE
 # =============================================================================
 
-def evaluate(model, X_train, X_test, y_train, y_test):
+def evaluate(model, X_train, X_test, y_train, y_test, small_dataset=False):
     y_pred  = model.predict(X_test)
     y_proba = model.predict_proba(X_test)[:, 1]
 
-    accuracy  = accuracy_score(y_test, y_pred)
-    auc_roc   = roc_auc_score(y_test, y_proba)
-    avg_prec  = average_precision_score(y_test, y_proba)
-    f1        = f1_score(y_test, y_pred)
-    cm        = confusion_matrix(y_test, y_pred)
+    accuracy = accuracy_score(y_test, y_pred)
+    f1       = f1_score(y_test, y_pred, zero_division=0)
+    cm       = confusion_matrix(y_test, y_pred)
 
-    cv = cross_val_score(
-        model, X_train, y_train,
-        cv=StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_SEED),
-        scoring='roc_auc', n_jobs=-1
-    )
+    # AUC only meaningful with both classes present in test set
+    if len(np.unique(y_test)) > 1:
+        auc_roc  = roc_auc_score(y_test, y_proba)
+        avg_prec = average_precision_score(y_test, y_proba)
+    else:
+        auc_roc  = float('nan')
+        avg_prec = float('nan')
 
-    tn, fp, fn, tp = cm.ravel()
+    # Use Leave-One-Out CV for small datasets, 5-fold for larger
+    # Skip CV entirely if too few residents (< 4) to do any meaningful split
+    if len(X_train) < 4 or y_train.nunique() < 2:
+        cv = np.array([auc_roc])   # placeholder
+        cv_label = 'N/A (too few residents for CV)'
+    elif small_dataset or len(X_train) < 30:
+        cv_method = LeaveOneOut()
+        cv_label  = 'Leave-One-Out CV'
+        cv = cross_val_score(
+            model, X_train, y_train,
+            cv=cv_method, scoring='roc_auc', n_jobs=-1,
+            error_score=0.5
+        )
+    else:
+        cv_method = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_SEED)
+        cv_label  = '5-Fold CV'
+        cv = cross_val_score(
+            model, X_train, y_train,
+            cv=cv_method, scoring='roc_auc', n_jobs=-1
+        )
+
+    tn, fp, fn, tp = cm.ravel() if cm.shape == (2, 2) else (0, 0, 0, cm[0, 0])
+
     print("\n  ┌─────────────────────────────────────────────────────┐")
     print("  │              MODEL PERFORMANCE SUMMARY              │")
     print("  ├─────────────────────────────────────────────────────┤")
@@ -355,196 +557,231 @@ def evaluate(model, X_train, X_test, y_train, y_test):
     print(f"  │  AUC-ROC:           {auc_roc:.3f}  (0.5=random, 1.0=perfect) │")
     print(f"  │  Avg Precision:     {avg_prec:.3f}                          │")
     print(f"  │  F1 Score:          {f1:.3f}                          │")
-    print(f"  │  Cross-Val AUC:     {cv.mean():.3f} ± {cv.std():.3f}              │")
+    print(f"  │  {cv_label}: {cv.mean():.3f} ± {cv.std():.3f}           │")
     print("  ├─────────────────────────────────────────────────────┤")
-    print(f"  │  True Positives:    {tp:4d}  (caught deteriorations)      │")
+    print(f"  │  True Positives:    {tp:4d}  (correctly flagged for PCNA)  │")
     print(f"  │  True Negatives:    {tn:4d}  (correctly stable)           │")
-    print(f"  │  False Positives:   {fp:4d}  (unnecessary alerts)         │")
+    print(f"  │  False Positives:   {fp:4d}  (unnecessary PCNA referrals) │")
     print(f"  │  False Negatives:   {fn:4d}  (missed — key metric)        │")
     print("  └─────────────────────────────────────────────────────┘")
-    print(f"\n{classification_report(y_test, y_pred, target_names=['Stable','Deteriorating'])}")
+    print(f"\n{classification_report(y_test, y_pred, target_names=['No PCNA','Needs PCNA'], zero_division=0)}")
 
-    return y_pred, y_proba, auc_roc, avg_prec, cv, cm
+    return y_pred, y_proba, auc_roc, avg_prec, cv, cm, cv_label
 
 
 # =============================================================================
 # STEP 5: GENERATE PERFORMANCE REPORT
 # =============================================================================
 
-def generate_report(model, rf_model, X_test, y_test, y_pred, y_proba,
-                    auc_roc, avg_prec, cv_scores, cm, feature_columns):
+def generate_report(model, X_test, y_test, y_pred, y_proba,
+                    auc_roc, avg_prec, cv_scores, cm, feature_columns, cv_label):
 
     BLUE, RED, GREEN = '#2563EB', '#DC2626', '#16A34A'
     ORANGE, PURPLE, GRAY = '#EA580C', '#7C3AED', '#6B7280'
     BG = '#F8FAFC'
 
-    fig = plt.figure(figsize=(22, 28), facecolor=BG)
+    fig = plt.figure(figsize=(22, 26), facecolor=BG)
     fig.suptitle(
-        'Palliative Care Patient Deterioration Prediction\nEnhanced Model — Performance Report',
+        'Palliative Care Needs Assessment (PCNA) Prediction Model\nPerformance Report',
         fontsize=18, fontweight='bold', y=0.98, color='#1E293B'
     )
-    gs = gridspec.GridSpec(4, 2, figure=fig, hspace=0.45, wspace=0.35,
-                           top=0.94, bottom=0.04, left=0.07, right=0.97)
+    gs = gridspec.GridSpec(4, 2, figure=fig, hspace=0.50, wspace=0.35,
+                           top=0.93, bottom=0.04, left=0.07, right=0.97)
 
     # ── ROC Curve ─────────────────────────────────────────────────────────
     ax1 = fig.add_subplot(gs[0, 0])
     ax1.set_facecolor('white')
-    fpr, tpr, _ = roc_curve(y_test, y_proba)
-    ax1.plot(fpr, tpr, color=BLUE, lw=2.5, label=f'Ensemble Model (AUC={auc_roc:.3f})')
-    ax1.plot([0,1],[0,1], color=GRAY, lw=1.5, ls='--', label='Random (AUC=0.50)')
-    ax1.fill_between(fpr, tpr, alpha=0.08, color=BLUE)
+    if not np.isnan(auc_roc):
+        fpr, tpr, _ = roc_curve(y_test, y_proba)
+        ax1.plot(fpr, tpr, color=BLUE, lw=2.5, label=f'PCNA Model (AUC={auc_roc:.3f})')
+        ax1.fill_between(fpr, tpr, alpha=0.08, color=BLUE)
+    ax1.plot([0, 1], [0, 1], color=GRAY, lw=1.5, ls='--', label='Random (AUC=0.50)')
     ax1.set_xlabel('False Positive Rate', fontsize=9)
-    ax1.set_ylabel('True Positive Rate', fontsize=9)
-    ax1.set_title('ROC Curve', fontsize=11, fontweight='bold', pad=8)
+    ax1.set_ylabel('True Positive Rate (Sensitivity)', fontsize=9)
+    ax1.set_title('ROC Curve — PCNA Prediction', fontsize=11, fontweight='bold', pad=8)
     ax1.legend(fontsize=9)
-    ax1.set_xlim([0,1]); ax1.set_ylim([0,1.02])
+    ax1.set_xlim([0, 1]); ax1.set_ylim([0, 1.02])
 
     # ── Precision-Recall ──────────────────────────────────────────────────
     ax2 = fig.add_subplot(gs[0, 1])
     ax2.set_facecolor('white')
-    prec, rec, thresholds_pr = precision_recall_curve(y_test, y_proba)
-    ax2.plot(rec, prec, color=ORANGE, lw=2.5, label=f'Model (AP={avg_prec:.3f})')
-    ax2.axhline(y=y_test.mean(), color=GRAY, lw=1.5, ls='--', label=f'Baseline: {y_test.mean():.2f}')
-    ax2.fill_between(rec, prec, alpha=0.08, color=ORANGE)
-    ax2.set_xlabel('Recall (% deteriorations caught)', fontsize=9)
-    ax2.set_ylabel('Precision (% alerts that are real)', fontsize=9)
+    if not np.isnan(avg_prec):
+        prec, rec, _ = precision_recall_curve(y_test, y_proba)
+        ax2.plot(rec, prec, color=ORANGE, lw=2.5, label=f'Model (AP={avg_prec:.3f})')
+        ax2.fill_between(rec, prec, alpha=0.08, color=ORANGE)
+    ax2.axhline(y=y_test.mean(), color=GRAY, lw=1.5, ls='--',
+                label=f'Baseline rate: {y_test.mean():.2f}')
+    ax2.set_xlabel('Recall (% of PCNA cases caught)', fontsize=9)
+    ax2.set_ylabel('Precision (% of PCNA alerts correct)', fontsize=9)
     ax2.set_title('Precision-Recall Curve', fontsize=11, fontweight='bold', pad=8)
     ax2.legend(fontsize=9)
-    ax2.set_xlim([0,1]); ax2.set_ylim([0,1.02])
+    ax2.set_xlim([0, 1]); ax2.set_ylim([0, 1.02])
 
     # ── Confusion Matrix ──────────────────────────────────────────────────
     ax3 = fig.add_subplot(gs[1, 0])
     ax3.set_facecolor('white')
-    tn, fp, fn, tp = cm.ravel()
+    tn, fp, fn, tp = cm.ravel() if cm.shape == (2, 2) else (0, 0, 0, cm[0, 0])
     total = cm.sum()
-    labels = np.array([
-        [f'True Negatives\n{tn:,}  ({tn/total:.1%})\n✓ Correctly stable',
-         f'False Positives\n{fp:,}  ({fp/total:.1%})\nUnneeded alert'],
-        [f'False Negatives\n{fn:,}  ({fn/total:.1%})\n✗ MISSED event',
-         f'True Positives\n{tp:,}  ({tp/total:.1%})\n✓ Caught event']
+    labels_cm = np.array([
+        [f'True Negatives\n{tn:,}  ({tn/total:.1%})\n✓ Correctly: No PCNA',
+         f'False Positives\n{fp:,}  ({fp/total:.1%})\nUnnecessary referral'],
+        [f'False Negatives\n{fn:,}  ({fn/total:.1%})\n✗ MISSED PCNA need',
+         f'True Positives\n{tp:,}  ({tp/total:.1%})\n✓ Correctly: Needs PCNA']
     ])
-    colors_cm = np.array([[GREEN, ORANGE],[RED, BLUE]])
+    colors_cm = np.array([[GREEN, ORANGE], [RED, BLUE]])
     for i in range(2):
         for j in range(2):
-            ax3.add_patch(plt.Rectangle((j,1-i),1,1,facecolor=colors_cm[i,j],alpha=0.15,edgecolor='white',linewidth=2))
-            ax3.text(j+0.5, 1.5-i, labels[i,j], ha='center', va='center',
-                     fontsize=8.5, fontweight='bold', color=colors_cm[i,j])
-    ax3.set_xlim(0,2); ax3.set_ylim(0,2)
-    ax3.set_xticks([0.5,1.5]); ax3.set_xticklabels(['Predicted: Stable','Predicted: Deteriorating'],fontsize=10)
-    ax3.set_yticks([0.5,1.5]); ax3.set_yticklabels(['Actual: Deteriorating','Actual: Stable'],fontsize=10)
+            ax3.add_patch(plt.Rectangle(
+                (j, 1-i), 1, 1,
+                facecolor=colors_cm[i, j], alpha=0.15,
+                edgecolor='white', linewidth=2
+            ))
+            ax3.text(j+0.5, 1.5-i, labels_cm[i, j],
+                     ha='center', va='center',
+                     fontsize=8.5, fontweight='bold', color=colors_cm[i, j])
+    ax3.set_xlim(0, 2); ax3.set_ylim(0, 2)
+    ax3.set_xticks([0.5, 1.5])
+    ax3.set_xticklabels(['Predicted: No PCNA', 'Predicted: Needs PCNA'], fontsize=9)
+    ax3.set_yticks([0.5, 1.5])
+    ax3.set_yticklabels(['Actual: Needs PCNA', 'Actual: No PCNA'], fontsize=9)
     ax3.set_title('Confusion Matrix', fontsize=11, fontweight='bold', pad=8)
     ax3.tick_params(length=0)
 
-    # ── Feature Importance (from Random Forest component) ─────────────────
+    # ── Feature Importance ────────────────────────────────────────────────
     ax4 = fig.add_subplot(gs[1, 1])
     ax4.set_facecolor('white')
-    # Extract the fitted RF from the ensemble's named estimators
     rf_component = model.named_estimators_['rf']
     importances = rf_component.feature_importances_
-    indices = np.argsort(importances)[-15:]  # Top 15
-    display_names = [FEATURE_DISPLAY_NAMES.get(feature_columns[i], feature_columns[i]) for i in indices]
-    bar_colors = [BLUE if importances[i] > np.median(importances) else '#93C5FD' for i in indices]
-    ax4.barh(range(len(indices)), importances[indices], color=bar_colors, edgecolor='white', height=0.7)
-    ax4.set_yticks(range(len(indices))); ax4.set_yticklabels(display_names, fontsize=8)
+    indices = np.argsort(importances)[-15:]
+    display_names = [
+        FEATURE_DISPLAY_NAMES.get(feature_columns[i], feature_columns[i])
+        for i in indices
+    ]
+    bar_colors = [
+        BLUE if importances[i] > np.median(importances) else '#93C5FD'
+        for i in indices
+    ]
+    ax4.barh(range(len(indices)), importances[indices], color=bar_colors, height=0.7, edgecolor='white')
+    ax4.set_yticks(range(len(indices)))
+    ax4.set_yticklabels(display_names, fontsize=7.5)
     ax4.set_xlabel('Importance Score', fontsize=9)
-    ax4.set_title('Feature Importance — Top 15 Predictors', fontsize=11, fontweight='bold', pad=8)
+    ax4.set_title('Feature Importance — Top 15 Predictors\n(which assessments drive the model)',
+                  fontsize=11, fontweight='bold', pad=8)
     for idx, val_idx in enumerate(indices):
-        ax4.text(importances[val_idx]+0.001, idx, f'{importances[val_idx]:.3f}',
-                 va='center', fontsize=7.5, color=BLUE)
+        ax4.text(importances[val_idx]+0.001, idx,
+                 f'{importances[val_idx]:.3f}', va='center', fontsize=7, color=BLUE)
 
     # ── Risk Score Distribution ───────────────────────────────────────────
     ax5 = fig.add_subplot(gs[2, 0])
     ax5.set_facecolor('white')
-    ax5.hist(y_proba[y_test==0], bins=40, alpha=0.55, color=GREEN, label='Stable', density=True, edgecolor='white')
-    ax5.hist(y_proba[y_test==1], bins=40, alpha=0.55, color=RED, label='Deteriorated', density=True, edgecolor='white')
-    ax5.axvline(x=0.5, color='black', lw=2, ls='--', label='Threshold (0.5)')
-    ax5.axvline(x=0.35, color=ORANGE, lw=1.5, ls=':', label='Conservative (0.35)')
-    ax5.set_xlabel('Predicted Risk Score', fontsize=9)
+    if len(y_proba) > 1:
+        ax5.hist(y_proba[y_test == 0], bins=20, alpha=0.55, color=GREEN,
+                 label='Does not need PCNA', density=True, edgecolor='white')
+        ax5.hist(y_proba[y_test == 1], bins=20, alpha=0.55, color=RED,
+                 label='Needs PCNA', density=True, edgecolor='white')
+        ax5.axvline(x=0.5, color='black', lw=2, ls='--', label='Decision threshold (0.5)')
+    ax5.set_xlabel('Predicted PCNA Risk Score (0=Low, 1=High)', fontsize=9)
     ax5.set_ylabel('Density', fontsize=9)
-    ax5.set_title('Risk Score Distributions\nClear separation = better model', fontsize=11, fontweight='bold', pad=8)
+    ax5.set_title('Risk Score Distribution\nClear separation = better discrimination',
+                  fontsize=11, fontweight='bold', pad=8)
     ax5.legend(fontsize=8.5)
 
-    # ── NEWS2 Score vs Model Score ────────────────────────────────────────
+    # ── Barthel vs Frailty scatter ────────────────────────────────────────
     ax6 = fig.add_subplot(gs[2, 1])
     ax6.set_facecolor('white')
-    if 'news2_score' in X_test.columns:
-        news2_vals = X_test['news2_score'].values
-        scatter = ax6.scatter(news2_vals, y_proba, c=y_test.values,
-                              cmap='RdYlGn_r', alpha=0.4, s=15, edgecolors='none')
-        plt.colorbar(scatter, ax=ax6, label='Actual Outcome (0=Stable, 1=Deteriorated)')
-        ax6.set_xlabel('NEWS2 Clinical Score (validated NHS score)', fontsize=9)
-        ax6.set_ylabel('Model Risk Score', fontsize=9)
-        ax6.set_title('Model vs NEWS2 Score\nHigh correlation = model aligns with clinical practice', fontsize=11, fontweight='bold', pad=8)
-        # Correlation
-        corr = np.corrcoef(news2_vals, y_proba)[0,1]
-        ax6.text(0.05, 0.92, f'Correlation: r={corr:.3f}', transform=ax6.transAxes,
-                 fontsize=10, color=BLUE, fontweight='bold')
+    x_feat = 'barthel_latest' if 'barthel_latest' in X_test.columns else feature_columns[0]
+    y_feat = 'frailty_latest' if 'frailty_latest' in X_test.columns else feature_columns[1]
+    scatter = ax6.scatter(
+        X_test[x_feat], X_test[y_feat],
+        c=y_test.values, cmap='RdYlGn_r',
+        alpha=0.6, s=60, edgecolors='gray', linewidths=0.5
+    )
+    plt.colorbar(scatter, ax=ax6, label='Actual (0=No PCNA, 1=Needs PCNA)')
+    ax6.set_xlabel(FEATURE_DISPLAY_NAMES.get(x_feat, x_feat), fontsize=9)
+    ax6.set_ylabel(FEATURE_DISPLAY_NAMES.get(y_feat, y_feat), fontsize=9)
+    ax6.set_title('Barthel Index vs Clinical Frailty Scale\n(by actual PCNA outcome)',
+                  fontsize=11, fontweight='bold', pad=8)
 
     # ── Cross-Validation ──────────────────────────────────────────────────
     ax7 = fig.add_subplot(gs[3, 0])
     ax7.set_facecolor('white')
-    folds = [f'Fold {i+1}' for i in range(len(cv_scores))]
+    folds = [f'Fold {i+1}' if len(cv_scores) <= 10 else f'{i+1}' for i in range(len(cv_scores))]
     bar_colors_cv = [GREEN if s >= cv_scores.mean() else BLUE for s in cv_scores]
-    bars = ax7.bar(folds, cv_scores, color=bar_colors_cv, edgecolor='white', width=0.5)
-    ax7.axhline(y=cv_scores.mean(), color=RED, lw=2, ls='--', label=f'Mean: {cv_scores.mean():.3f}')
-    ax7.fill_between([-0.5, len(cv_scores)-0.5],
-                     cv_scores.mean()-cv_scores.std(), cv_scores.mean()+cv_scores.std(),
-                     alpha=0.1, color=RED, label=f'±1 SD: {cv_scores.std():.3f}')
-    for bar, s in zip(bars, cv_scores):
-        ax7.text(bar.get_x()+bar.get_width()/2, bar.get_height()+0.002,
-                 f'{s:.3f}', ha='center', va='bottom', fontsize=10, fontweight='bold')
+    bars = ax7.bar(folds, cv_scores, color=bar_colors_cv, edgecolor='white',
+                   width=0.5 if len(cv_scores) <= 10 else 0.8)
+    ax7.axhline(y=cv_scores.mean(), color=RED, lw=2, ls='--',
+                label=f'Mean: {cv_scores.mean():.3f}')
+    ax7.fill_between(
+        [-0.5, len(cv_scores)-0.5],
+        cv_scores.mean()-cv_scores.std(), cv_scores.mean()+cv_scores.std(),
+        alpha=0.1, color=RED, label=f'±1 SD: {cv_scores.std():.3f}'
+    )
+    if len(cv_scores) <= 15:
+        for bar, s in zip(bars, cv_scores):
+            ax7.text(bar.get_x()+bar.get_width()/2, bar.get_height()+0.005,
+                     f'{s:.2f}', ha='center', va='bottom', fontsize=7, fontweight='bold')
     ax7.set_ylabel('AUC-ROC', fontsize=9)
-    ax7.set_ylim([0.5, 1.0])
-    ax7.set_title('5-Fold Cross-Validation\nLow variance = model will generalise to new patients', fontsize=11, fontweight='bold', pad=8)
+    ax7.set_ylim([0.0, 1.0])
+    ax7.set_title(f'{cv_label}\n(consistency across resident subsets)',
+                  fontsize=11, fontweight='bold', pad=8)
     ax7.legend(fontsize=9)
+    if len(cv_scores) > 10:
+        ax7.set_xticks([])
 
-    # ── Calibration Curve ────────────────────────────────────────────────
+    # ── Calibration Curve ─────────────────────────────────────────────────
     ax8 = fig.add_subplot(gs[3, 1])
     ax8.set_facecolor('white')
-    fraction_of_positives, mean_predicted_value = calibration_curve(y_test, y_proba, n_bins=10)
-    ax8.plot(mean_predicted_value, fraction_of_positives, 's-', color=BLUE, lw=2, label='Model')
-    ax8.plot([0,1],[0,1], color=GRAY, lw=1.5, ls='--', label='Perfectly calibrated')
-    ax8.fill_between([0,1],[0,1], alpha=0.05, color=GRAY)
-    ax8.set_xlabel('Mean Predicted Risk Score', fontsize=9)
-    ax8.set_ylabel('Actual Fraction That Deteriorated', fontsize=9)
-    ax8.set_title('Calibration Curve\nDo risk scores match real-world probability?\n(dots on the diagonal = well calibrated)', fontsize=11, fontweight='bold', pad=8)
+    if len(y_proba) >= 10 and len(np.unique(y_test)) > 1:
+        try:
+            frac_pos, mean_pred = calibration_curve(y_test, y_proba, n_bins=min(10, len(y_proba)//2))
+            ax8.plot(mean_pred, frac_pos, 's-', color=BLUE, lw=2, label='PCNA Model')
+        except Exception:
+            ax8.text(0.5, 0.5, 'Insufficient data for calibration curve',
+                     ha='center', va='center', transform=ax8.transAxes, color=GRAY)
+    else:
+        ax8.text(0.5, 0.5, 'Insufficient data for calibration curve\n(more residents needed)',
+                 ha='center', va='center', transform=ax8.transAxes, color=GRAY, fontsize=10)
+    ax8.plot([0, 1], [0, 1], color=GRAY, lw=1.5, ls='--', label='Perfectly calibrated')
+    ax8.set_xlabel('Mean Predicted PCNA Risk Score', fontsize=9)
+    ax8.set_ylabel('Actual PCNA Rate', fontsize=9)
+    ax8.set_title('Calibration Curve\n(does risk score match real-world PCNA rate?)',
+                  fontsize=11, fontweight='bold', pad=8)
     ax8.legend(fontsize=9)
-    ax8.set_xlim([0,1]); ax8.set_ylim([0,1])
+    ax8.set_xlim([0, 1]); ax8.set_ylim([0, 1])
 
     os.makedirs('outputs', exist_ok=True)
-    out_path = 'outputs/model_performance_report.png'
+    out_path = 'outputs/pcna_model_performance_report.png'
     plt.savefig(out_path, dpi=160, bbox_inches='tight', facecolor=BG)
     plt.close()
     print(f"  ✓ Performance report → {out_path}")
 
 
 # =============================================================================
-# STEP 6: SAVE MODEL + METADATA
+# STEP 6: SAVE MODEL
 # =============================================================================
 
-def save_model(model, feature_columns, auc_roc, cv_scores, label_encoder):
+def save_model(model, feature_columns, auc_roc, cv_scores):
     os.makedirs('model', exist_ok=True)
     model_bundle = {
         'model':            model,
         'feature_columns':  feature_columns,
-        'label_encoder':    label_encoder,
         'auc_roc':          auc_roc,
         'cv_mean':          float(cv_scores.mean()),
         'cv_std':           float(cv_scores.std()),
         'trained_at':       datetime.now().isoformat(),
         'target_column':    TARGET_COLUMN,
         'feature_display':  FEATURE_DISPLAY_NAMES,
+        'concern_keywords': CONCERN_KEYWORDS,
     }
     with open('model/trained_model.pkl', 'wb') as f:
         pickle.dump(model_bundle, f)
 
-    # Also save metadata as readable JSON
-    meta = {k: v for k, v in model_bundle.items() if k not in ['model', 'label_encoder']}
+    meta = {k: v for k, v in model_bundle.items() if k not in ['model']}
     with open('model/model_metadata.json', 'w') as f:
         json.dump(meta, f, indent=2)
 
-    print(f"  ✓ Model saved → model/trained_model.pkl")
-    print(f"  ✓ Metadata  → model/model_metadata.json")
+    print("  ✓ Model saved  → model/trained_model.pkl")
+    print("  ✓ Metadata     → model/model_metadata.json")
 
 
 # =============================================================================
@@ -552,69 +789,91 @@ def save_model(model, feature_columns, auc_roc, cv_scores, label_encoder):
 # =============================================================================
 
 def main():
-    parser = argparse.ArgumentParser(description='Train palliative care deterioration model')
-    parser.add_argument('--data', type=str, default=None,
-                        help='Path to Excel file with real patient data (optional)')
-    parser.add_argument('--patients', type=int, default=1000,
-                        help='Number of dummy patients to generate if no --data provided')
+    parser = argparse.ArgumentParser(
+        description='Train PCNA prediction model on real or dummy resident data'
+    )
+    parser.add_argument(
+        '--data', type=str, default=None,
+        help='Path to PCNA root folder containing resident sub-folders (optional)'
+    )
+    parser.add_argument(
+        '--residents', type=int, default=200,
+        help='Number of synthetic residents to generate if no --data provided (default: 200)'
+    )
     args = parser.parse_args()
 
     print("=" * 60)
-    print("  PALLIATIVE CARE AI — TRAINING")
+    print("  PCNA PREDICTION MODEL — TRAINING")
     print("=" * 60)
 
-    # Load data
+    # ── Load data ─────────────────────────────────────────────────────────
     print("\n[1/6] Loading data...")
     if args.data:
-        print(f"  Loading real data from: {args.data}")
-        df = pd.read_excel(args.data)
-        print(f"  ✓ Loaded {len(df):,} rows, {len(df.columns)} columns")
+        print(f"  Loading real resident data from: {args.data}")
+        df = discover_and_load_all_residents(args.data)
+        is_small = len(df) < 30
     else:
-        print("  No --data file provided. Using dummy data.")
-        df = generate_dummy_data(n_patients=args.patients)
+        print("  No --data folder provided. Using synthetic dummy data.")
+        print("  TIP: Run with --data ./PCNA to train on real resident data.\n")
+        df = generate_dummy_data(n_residents=args.residents)
+        is_small = False
 
-    # Feature engineering
-    print("\n[2/6] Engineering features...")
-    df, feature_columns = engineer_features(df)
+    # ── Prepare features ──────────────────────────────────────────────────
+    print("\n[2/6] Preparing features...")
+    available_features = [f for f in FEATURE_COLUMNS if f in df.columns]
+    missing_features   = [f for f in FEATURE_COLUMNS if f not in df.columns]
+    if missing_features:
+        print(f"  [WARN] Missing features (will be skipped): {missing_features}")
 
-    X = df[feature_columns]
+    X = df[available_features].fillna(df[available_features].median())
     y = df[TARGET_COLUMN]
 
-    # Label encoder (needed for prediction later)
-    le = LabelEncoder()
-    le.fit(['Alert', 'Confused', 'Drowsy', 'Unresponsive'])
+    print(f"  ✓ Features used:  {len(available_features)}")
+    print(f"  ✓ Total residents: {len(df)}")
+    print(f"  ✓ PCNA positive:   {y.sum()} ({y.mean():.1%})")
 
-    # Split
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.20, random_state=RANDOM_SEED, stratify=y
-    )
-    print(f"\n[3/6] Train: {len(X_train):,} | Test: {len(X_test):,}")
+    # ── Split ─────────────────────────────────────────────────────────────
+    if len(df) >= 10:
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=0.20, random_state=RANDOM_SEED,
+            stratify=y if y.nunique() > 1 else None
+        )
+    else:
+        print("  [WARN] Very few residents — using all data for training and testing.")
+        X_train, X_test, y_train, y_test = X, X, y, y
 
-    # Train
-    print("\n[4/6] Training ensemble model (RF + GradientBoosting + LogisticRegression)...")
-    ensemble, rf_model, gb_model = train_ensemble(X_train, y_train)
+    print(f"\n[3/6] Train: {len(X_train)} residents | Test: {len(X_test)} residents")
+
+    # ── Train ─────────────────────────────────────────────────────────────
+    print("\n[4/6] Training ensemble model (RandomForest + GradientBoosting + LogisticRegression)...")
+    model = train_ensemble(X_train, y_train)
     print("  ✓ Ensemble trained")
 
-    # Evaluate
+    # ── Evaluate ──────────────────────────────────────────────────────────
     print("\n[5/6] Evaluating...")
-    y_pred, y_proba, auc_roc, avg_prec, cv_scores, cm = evaluate(
-        ensemble, X_train, X_test, y_train, y_test
+    cv_label = 'Leave-One-Out CV' if is_small else '5-Fold CV'
+    y_pred, y_proba, auc_roc, avg_prec, cv_scores, cm, cv_label = evaluate(
+        model, X_train, X_test, y_train, y_test, small_dataset=is_small
     )
 
-    # Report
-    print("\n[6/6] Generating report...")
-    generate_report(ensemble, rf_model, X_test, y_test, y_pred, y_proba,
-                    auc_roc, avg_prec, cv_scores, cm, feature_columns)
+    # ── Report ────────────────────────────────────────────────────────────
+    print("\n[6/6] Generating performance report...")
+    generate_report(
+        model, X_test, y_test, y_pred, y_proba,
+        auc_roc, avg_prec, cv_scores, cm, available_features, cv_label
+    )
 
-    # Save
-    save_model(ensemble, feature_columns, auc_roc, cv_scores, le)
+    # ── Save ──────────────────────────────────────────────────────────────
+    save_model(model, available_features, auc_roc, cv_scores)
 
     print("\n" + "=" * 60)
     print("  ✅ TRAINING COMPLETE")
-    print(f"  AUC-ROC: {auc_roc:.3f} | CV Mean: {cv_scores.mean():.3f}")
+    print(f"  AUC-ROC: {auc_roc:.3f}  |  CV Mean: {cv_scores.mean():.3f}")
+    print()
     print("  Next steps:")
-    print("    Predict on new data:  python predict.py --data new_patients.xlsx")
-    print("    Start web interface:  python app.py")
+    print("    Train on real data:    python train_model.py --data ./PCNA")
+    print("    Predict new residents: python predict.py --data ./new_residents_folder")
+    print("    Launch web interface:  python app.py")
     print("=" * 60)
 
 
