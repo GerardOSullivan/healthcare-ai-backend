@@ -33,10 +33,10 @@
     "priority_note_count",
     "night_note_count"
   ],
-  "auc_roc": 0.6826314299462106,
-  "cv_mean": 0.67839573089894,
-  "cv_std": 0.009618667429876928,
-  "trained_at": "2026-02-23T17:27:44.388565",
+  "auc_roc": 0.6918645322678079,
+  "cv_mean": 0.6930507336823153,
+  "cv_std": 0.003475078614450941,
+  "trained_at": "2026-02-23T18:14:34.565754",
   "target_column": "needs_pcna",
   "feature_display": {
     "age": "Resident Age",
